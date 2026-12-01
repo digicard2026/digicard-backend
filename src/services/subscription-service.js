@@ -151,7 +151,53 @@ exports.getUserSubscriptionStatus = async (userId) => {
     if (user) queryUserId = user._id;
   }
 
-  await activateDuePaidSubscriptionForUser(queryUserId);
+  const now = new Date();
+  await activateDuePaidSubscriptionForUser(queryUserId, now);
+  const scheduledPaidPlan = await UserSubscription.findOne({
+    userId: queryUserId,
+    activationScheduled: true,
+    status: "pending",
+    paymentStatus: "success",
+    startDate: { $gt: now },
+    endDate: { $gt: now }
+  }).sort({ createdAt: -1 });
+
+  if (scheduledPaidPlan) {
+    const activeTrial = await UserSubscription.findOne({
+      userId: queryUserId,
+      status: "active",
+      paymentStatus: "free_trial",
+      endDate: { $gt: now }
+    }).sort({ createdAt: -1 });
+
+    if (activeTrial) {
+      const scheduledAddons = scheduledPaidPlan.purchasedAddons || [];
+      const scheduledFields = scheduledPaidPlan.unlockedFields || [];
+      const trialAddons = activeTrial.purchasedAddons || [];
+      const trialFields = activeTrial.unlockedFields || [];
+      const entitlementsChanged =
+        String(activeTrial.planId || "") !== String(scheduledPaidPlan.planId || "") ||
+        activeTrial.planName !== scheduledPaidPlan.planName ||
+        activeTrial.planCategory !== scheduledPaidPlan.planCategory ||
+        activeTrial.duration !== scheduledPaidPlan.duration ||
+        !activeTrial.trialPlanLocked ||
+        activeTrial.trialPlanOrderId !== scheduledPaidPlan.razorpayOrderId ||
+        JSON.stringify(trialAddons) !== JSON.stringify(scheduledAddons) ||
+        JSON.stringify(trialFields) !== JSON.stringify(scheduledFields);
+
+      if (entitlementsChanged) {
+        activeTrial.planId = scheduledPaidPlan.planId;
+        activeTrial.planName = scheduledPaidPlan.planName;
+        activeTrial.planCategory = scheduledPaidPlan.planCategory;
+        activeTrial.duration = scheduledPaidPlan.duration;
+        activeTrial.purchasedAddons = scheduledAddons;
+        activeTrial.unlockedFields = scheduledFields;
+        activeTrial.trialPlanLocked = true;
+        activeTrial.trialPlanOrderId = scheduledPaidPlan.razorpayOrderId;
+        await activeTrial.save();
+      }
+    }
+  }
 
   let subscription = await UserSubscription.findOne({
     userId: queryUserId,
@@ -202,7 +248,6 @@ exports.getUserSubscriptionStatus = async (userId) => {
     }
   }
 
-  const now = new Date();
   const endDate = new Date(subscription.endDate);
 
   const diffMs = endDate - now;
@@ -235,6 +280,7 @@ exports.getUserSubscriptionStatus = async (userId) => {
     subscription.paymentStatus !== "paid" &&
     (subscription.paymentStatus === "free_trial" || (!subscription.amountPaid && !subscription.paymentId))
   );
+  const isTrialPlanLocked = Boolean(isTrial && !isExpired && subscription.trialPlanLocked);
 
   return {
     hasSubscription: true,
@@ -254,6 +300,20 @@ exports.getUserSubscriptionStatus = async (userId) => {
     paymentStatus: subscription.paymentStatus || (isTrial ? "free_trial" : "success"),
     isTrial: isTrial,
     activationScheduled: isScheduled,
+    hasScheduledPaidPlan: Boolean(scheduledPaidPlan),
+    scheduledPlanName: scheduledPaidPlan?.planName || null,
+    trialPlanLocked: Boolean(isTrialPlanLocked || scheduledPaidPlan),
+    lockedPlanName: scheduledPaidPlan?.planName || (isTrialPlanLocked ? resolvedPlanName : null),
+    lockedAddons: scheduledPaidPlan?.purchasedAddons || (isTrialPlanLocked ? subscription.purchasedAddons || [] : []),
+    scheduledPlan: scheduledPaidPlan ? {
+      planName: scheduledPaidPlan.planName,
+      planCategory: scheduledPaidPlan.planCategory,
+      startDate: scheduledPaidPlan.startDate,
+      endDate: scheduledPaidPlan.endDate,
+      duration: scheduledPaidPlan.duration,
+      amountPaid: scheduledPaidPlan.amountPaid,
+      purchasedAddons: scheduledPaidPlan.purchasedAddons || []
+    } : null,
     trialDaysLeft: isTrial ? (isExpired ? 0 : daysLeft) : 0,
     purchasedAddons: subscription.purchasedAddons || [],
     unlockedFields: subscription.unlockedFields || [],
@@ -435,6 +495,36 @@ exports.updateUserSubscriptionPlan = async ({ userId, email, planName, planCateg
       return { success: false, message: "User not found for plan update" };
     }
 
+    const activeTrial = await UserSubscription.findOne({
+      userId: queryUserId,
+      status: "active",
+      paymentStatus: "free_trial",
+      endDate: { $gt: new Date() }
+    });
+    if (activeTrial) {
+      const scheduledPaidPlan = await UserSubscription.findOne({
+        userId: queryUserId,
+        activationScheduled: true,
+        status: "pending",
+        paymentStatus: "success",
+        startDate: { $gt: new Date() },
+        endDate: { $gt: new Date() }
+      });
+      if (scheduledPaidPlan) {
+        return {
+          success: false,
+          message: "A paid plan is already scheduled to start after your free trial."
+        };
+      }
+
+      return exports.updateTrialPlanSelection({
+        userId: queryUserId,
+        planName,
+        billingCycle,
+        selectedAddons
+      });
+    }
+
     const canonicalKey = normalizePlanKey(planName);
     const master = MASTER_PLANS[canonicalKey] || MASTER_PLANS.business;
 
@@ -517,10 +607,18 @@ exports.updateTrialPlanSelection = async ({ userId, planName, billingCycle = "mo
       return { success: false, message: "User and plan are required" };
     }
 
-    let trialSubscription = await UserSubscription.findOne({ userId }).sort({ createdAt: -1 });
+    let trialSubscription = await UserSubscription.findOne({
+      userId,
+      paymentStatus: "free_trial",
+      status: { $in: ["active", "expired"] }
+    }).sort({ createdAt: -1 });
     if (!trialSubscription) {
       await exports.getUserSubscriptionStatus(userId);
-      trialSubscription = await UserSubscription.findOne({ userId }).sort({ createdAt: -1 });
+      trialSubscription = await UserSubscription.findOne({
+        userId,
+        paymentStatus: "free_trial",
+        status: { $in: ["active", "expired"] }
+      }).sort({ createdAt: -1 });
     }
 
     if (
@@ -534,9 +632,60 @@ exports.updateTrialPlanSelection = async ({ userId, planName, billingCycle = "mo
       };
     }
 
+    const now = new Date();
+    const trialExpired = new Date(trialSubscription.endDate) <= now;
     const canonicalKey = normalizePlanKey(planName);
     const master = MASTER_PLANS[canonicalKey] || MASTER_PLANS.personal;
     const durationCycle = billingCycle === "yearly" ? "yearly" : "monthly";
+    const sanitizedAddons = Array.isArray(selectedAddons)
+      ? [...new Set(selectedAddons.map(addon => String(addon).toLowerCase().trim()).filter(Boolean))]
+      : [];
+    const scheduledPaidPlan = await UserSubscription.findOne({
+      userId,
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success"
+    }).sort({ createdAt: -1 });
+    const existingPlanName = scheduledPaidPlan?.planName || trialSubscription.planName;
+    const existingAddons = scheduledPaidPlan?.purchasedAddons || trialSubscription.purchasedAddons || [];
+    const isPlanLocked = Boolean(scheduledPaidPlan || (trialSubscription.trialPlanLocked && !trialExpired));
+    const requestedAddons = [...sanitizedAddons].sort();
+    const lockedAddons = [...new Set(existingAddons.map(addon => String(addon).toLowerCase().trim()))].sort();
+
+    if (isPlanLocked) {
+      const requestedPlanMatches = normalizePlanKey(existingPlanName) === canonicalKey;
+      const requestedAddonsMatch =
+        JSON.stringify(requestedAddons) === JSON.stringify(lockedAddons);
+
+      if (!requestedPlanMatches || !requestedAddonsMatch) {
+        return {
+          success: false,
+          code: "TRIAL_PLAN_LOCKED",
+          message: `Your trial plan is locked to ${existingPlanName}. You cannot change the plan or add-ons during this trial.`
+        };
+      }
+
+      if (scheduledPaidPlan && !trialSubscription.trialPlanLocked) {
+        trialSubscription.planId = scheduledPaidPlan.planId;
+        trialSubscription.planName = scheduledPaidPlan.planName;
+        trialSubscription.planCategory = scheduledPaidPlan.planCategory;
+        trialSubscription.duration = scheduledPaidPlan.duration;
+        trialSubscription.purchasedAddons = existingAddons;
+        trialSubscription.unlockedFields = scheduledPaidPlan.unlockedFields || [];
+        trialSubscription.trialPlanLocked = true;
+        trialSubscription.trialPlanOrderId = scheduledPaidPlan.razorpayOrderId;
+        await trialSubscription.save();
+      }
+
+      return {
+        success: true,
+        trialExpired,
+        trialPlanLocked: true,
+        subscription: trialSubscription,
+        message: "Your trial plan is locked and cannot be changed."
+      };
+    }
+
     const plan = await Plan.findOne({
       $or: [
         { name: new RegExp(`^${master.name}$`, "i") },
@@ -545,25 +694,66 @@ exports.updateTrialPlanSelection = async ({ userId, planName, billingCycle = "mo
       duration: durationCycle
     });
 
-    const sanitizedAddons = Array.isArray(selectedAddons)
-      ? [...new Set(selectedAddons.map(addon => String(addon).toLowerCase().trim()).filter(Boolean))]
-      : [];
-    const trialExpired = new Date(trialSubscription.endDate) <= new Date();
+    const trialUpdateFilter = {
+      _id: trialSubscription._id,
+      paymentStatus: "free_trial",
+      status: trialExpired ? { $in: ["active", "expired"] } : "active",
+      ...(trialExpired
+        ? { endDate: { $lte: now } }
+        : { endDate: { $gt: now }, trialPlanLocked: { $ne: true } })
+    };
+    const updatedTrial = await UserSubscription.findOneAndUpdate(
+      trialUpdateFilter,
+      {
+        $set: {
+          planId: plan ? plan._id : null,
+          planName: master.name,
+          planCategory: plan?.category || master.category,
+          duration: durationCycle,
+          purchasedAddons: sanitizedAddons,
+          amountPaid: 0,
+          paymentStatus: "free_trial",
+          status: trialExpired ? "expired" : "active",
+          trialPlanLocked: !trialExpired,
+          trialPlanOrderId: null
+        }
+      },
+      { new: true }
+    );
 
-    trialSubscription.planId = plan ? plan._id : undefined;
-    trialSubscription.planName = master.name;
-    trialSubscription.planCategory = plan?.category || master.category;
-    trialSubscription.duration = durationCycle;
-    trialSubscription.purchasedAddons = sanitizedAddons;
-    trialSubscription.amountPaid = 0;
-    trialSubscription.paymentStatus = "free_trial";
-    trialSubscription.status = trialExpired ? "expired" : "active";
-    await trialSubscription.save();
+    if (!updatedTrial) {
+      const currentTrial = await UserSubscription.findById(trialSubscription._id);
+      if (currentTrial?.trialPlanLocked && !trialExpired) {
+        const samePlan = normalizePlanKey(currentTrial.planName) === canonicalKey;
+        const currentAddons = [...new Set((currentTrial.purchasedAddons || [])
+          .map(addon => String(addon).toLowerCase().trim()))].sort();
+        if (samePlan && JSON.stringify(currentAddons) === JSON.stringify(requestedAddons)) {
+          return {
+            success: true,
+            trialExpired: false,
+            trialPlanLocked: true,
+            subscription: currentTrial,
+            message: "Your trial plan is locked and cannot be changed."
+          };
+        }
+        return {
+          success: false,
+          code: "TRIAL_PLAN_LOCKED",
+          message: `Your trial plan is locked to ${currentTrial.planName}. You cannot change the plan or add-ons during this trial.`
+        };
+      }
+
+      return {
+        success: false,
+        message: "Your trial changed while saving this selection. Refresh the page and try again."
+      };
+    }
 
     return {
       success: true,
       trialExpired,
-      subscription: trialSubscription,
+      trialPlanLocked: updatedTrial.trialPlanLocked,
+      subscription: updatedTrial,
       message: trialExpired
         ? "Your free trial has expired. Complete checkout to activate your plan."
         : "Your plan and add-ons are saved for your free trial."

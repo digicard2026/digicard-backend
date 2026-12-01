@@ -136,6 +136,30 @@ exports.createOrderWithSubscription = async (
 
     const canonicalKey = normalizePlanKey(cleanPlanName || planName || planId);
     const masterMeta = MASTER_PLANS_MAP[canonicalKey] || MASTER_PLANS_MAP.business;
+    const normalizedAddonKeys = Array.isArray(selectedAddons)
+      ? [...new Set(selectedAddons.map(a => String(a).toLowerCase().trim()).filter(Boolean))]
+      : [];
+    const activeTrial = await UserSubscription.findOne({
+      userId,
+      status: "active",
+      paymentStatus: "free_trial",
+      endDate: { $gt: new Date() }
+    }).sort({ createdAt: -1 });
+
+    if (activeTrial?.trialPlanLocked) {
+      const lockedAddons = [...new Set((activeTrial.purchasedAddons || [])
+        .map(addon => String(addon).toLowerCase().trim()))].sort();
+      const requestedAddons = [...normalizedAddonKeys].sort();
+      if (
+        normalizePlanKey(activeTrial.planName) !== canonicalKey ||
+        JSON.stringify(lockedAddons) !== JSON.stringify(requestedAddons)
+      ) {
+        return {
+          success: false,
+          message: "Your trial plan and add-ons are locked. You cannot purchase a different selection during this trial."
+        };
+      }
+    }
 
     // Get plan details (support ObjectId or name)
     let plan = null;
@@ -185,9 +209,6 @@ exports.createOrderWithSubscription = async (
 
     // Calculate add-on prices and collect unlocked fields
     let addonTotal = 0;
-    const normalizedAddonKeys = Array.isArray(selectedAddons)
-      ? [...new Set(selectedAddons.map(a => String(a).toLowerCase().trim()).filter(Boolean))]
-      : [];
     const unlockedFieldsSet = new Set(plan.allowedFields || []);
 
     // Try finding in DB, with fallback to static catalog
@@ -485,6 +506,83 @@ exports.verifyAndActivateSubscription = async (
       paymentStatus: "free_trial",
       endDate: { $gt: now }
     }).sort({ createdAt: -1 });
+
+    const existingScheduledPlan = await UserSubscription.findOne({
+      userId,
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success"
+    });
+    if (existingScheduledPlan) {
+      return {
+        success: false,
+        isValid: false,
+        message: "A paid plan has already been scheduled for this trial. If this payment was charged, contact support."
+      };
+    }
+
+    if (activeTrial) {
+      const requestedAddons = [...new Set((subscriptionPlan.purchasedAddons || [])
+        .map(addon => String(addon).toLowerCase().trim()))].sort();
+      const lockedAddons = [...new Set((activeTrial.purchasedAddons || [])
+        .map(addon => String(addon).toLowerCase().trim()))].sort();
+      const expectedPlanName = masterMeta.name || plan.name;
+      const selectedAddonKeys = subscriptionPlan.purchasedAddons || [];
+
+      if (
+        activeTrial.trialPlanLocked &&
+        (
+          normalizePlanKey(activeTrial.planName) !== canonicalKey ||
+          JSON.stringify(lockedAddons) !== JSON.stringify(requestedAddons)
+        )
+      ) {
+        return {
+          success: false,
+          isValid: false,
+          message: "This payment does not match the plan locked to your trial. If you were charged, contact support."
+        };
+      }
+
+      const claimedTrial = await UserSubscription.findOneAndUpdate(
+        {
+          _id: activeTrial._id,
+          $or: [
+            { trialPlanLocked: { $ne: true } },
+            {
+              $and: [
+                { trialPlanOrderId: null },
+                { planName: expectedPlanName },
+                { purchasedAddons: { $all: selectedAddonKeys } },
+                { purchasedAddons: { $size: selectedAddonKeys.length } }
+              ]
+            },
+            { trialPlanOrderId: razorpay_order_id }
+          ]
+        },
+        {
+          $set: {
+            planId: plan._id,
+            planName: expectedPlanName,
+            planCategory: masterMeta.category || plan.categoryGroup || plan.category,
+            duration: savedDuration,
+            purchasedAddons: selectedAddonKeys,
+            unlockedFields: subscriptionPlan.unlockedFields || [],
+            trialPlanLocked: true,
+            trialPlanOrderId: razorpay_order_id
+          }
+        },
+        { new: true }
+      );
+
+      if (!claimedTrial) {
+        return {
+          success: false,
+          isValid: false,
+          message: "Another plan selection is already locked for this trial. If you were charged, contact support."
+        };
+      }
+    }
+
     const startDate = activeTrial ? new Date(activeTrial.endDate) : now;
     const activationScheduled = startDate > now;
     const { startDate: subscriptionStartDate, endDate } = calculateDates(durationDays, startDate);

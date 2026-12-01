@@ -68,6 +68,16 @@ const UserSubscriptionSchema = new mongoose.Schema(
       default: false
     },
 
+    trialPlanLocked: {
+      type: Boolean,
+      default: false
+    },
+
+    trialPlanOrderId: {
+      type: String,
+      default: null
+    },
+
     amountPaid: {
       type: Number,
       default: 0
