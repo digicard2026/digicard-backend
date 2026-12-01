@@ -23,6 +23,7 @@ const cardController = require('./src/controllers/card-controller');
 //  const digicard =require()
 const franchisePartner = require('./src/routes/franchisePartner-routes')
 const subscriptionRoutes = require('./src/routes/subscription-routes');
+const { activateDuePaidSubscriptions } = require('./src/services/subscription-service');
 const planRoute = require('./src/routes/plan-route');
 const paymentRoute = require('./src/routes/payment-routes');
 const adminRoutes = require("./src/routes/admin-routes");
@@ -47,7 +48,16 @@ app.use(cookieParser({ limit: '50mb', extended: true }));
 
 // Serve static uploads for KYC documents, receipts, and proofs
 app.use('/uploads', express.static(path.join(__dirname, 'src/uploads')));
-connectDB();
+const runScheduledSubscriptionActivation = () => {
+  activateDuePaidSubscriptions().catch((error) => {
+    console.error("Scheduled subscription activation failed:", error);
+  });
+};
+
+connectDB()
+  .then(runScheduledSubscriptionActivation)
+  .catch((error) => console.error("Could not initialize subscription activation:", error));
+setInterval(runScheduledSubscriptionActivation, 60 * 1000);
 
 app.get("/api/v1", (req, res) => {
   res.send("Welcome to Gravitywave Labs HMS API");

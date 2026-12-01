@@ -63,6 +63,11 @@ const UserSubscriptionSchema = new mongoose.Schema(
       index: true
     },
 
+    activationScheduled: {
+      type: Boolean,
+      default: false
+    },
+
     amountPaid: {
       type: Number,
       default: 0

@@ -36,6 +36,113 @@ const normalizePlanKey = (raw = "") => {
   return "personal";
 };
 
+const syncUserCardsToPlan = async (userId, planName, emailFallback = "") => {
+  const user = await User.findById(userId);
+  const email = (user?.email || emailFallback).trim().toLowerCase();
+  const cardFilters = [{ userId }, { createdBy: userId }];
+
+  if (mongoose.Types.ObjectId.isValid(userId)) {
+    cardFilters.push({ createdBy: new mongoose.Types.ObjectId(userId) });
+  }
+  if (email) {
+    cardFilters.push({ email }, { userEmail: email });
+  }
+
+  await Card.updateMany(
+    { $or: cardFilters },
+    { $set: { isTrialCard: false, cardType: planName } }
+  );
+};
+exports.syncUserCardsToPlan = syncUserCardsToPlan;
+
+const activateDuePaidSubscriptionForUser = async (userId, now = new Date()) => {
+  await UserSubscription.updateMany(
+    {
+      userId,
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success",
+      endDate: { $lte: now }
+    },
+    { $set: { status: "expired" } }
+  );
+
+  const scheduled = await UserSubscription.findOne({
+    userId,
+    activationScheduled: true,
+    status: "pending",
+    paymentStatus: "success",
+    startDate: { $lte: now },
+    endDate: { $gt: now }
+  }).sort({ createdAt: -1 });
+
+  if (!scheduled) return null;
+
+  const activated = await UserSubscription.findOneAndUpdate(
+    {
+      _id: scheduled._id,
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success",
+      startDate: { $lte: now },
+      endDate: { $gt: now }
+    },
+    { $set: { status: "active" } },
+    { new: true }
+  );
+
+  if (!activated) return null;
+
+  await UserSubscription.updateMany(
+    {
+      userId,
+      status: "active",
+      _id: { $ne: activated._id },
+      endDate: { $lte: activated.startDate }
+    },
+    { $set: { status: "expired" } }
+  );
+
+  try {
+    await syncUserCardsToPlan(userId, activated.planName);
+  } catch (error) {
+    console.error("Could not update cards when scheduled plan started:", error);
+  }
+
+  return activated;
+};
+
+exports.activateDuePaidSubscriptions = async () => {
+  const now = new Date();
+  await UserSubscription.updateMany(
+    {
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success",
+      endDate: { $lte: now }
+    },
+    { $set: { status: "expired" } }
+  );
+
+  const dueUserIds = await UserSubscription.distinct("userId", {
+    activationScheduled: true,
+    status: "pending",
+    paymentStatus: "success",
+    startDate: { $lte: now },
+    endDate: { $gt: now }
+  });
+
+  for (const userId of dueUserIds) {
+    try {
+      await activateDuePaidSubscriptionForUser(userId, now);
+    } catch (error) {
+      console.error(`Could not activate scheduled paid plan for user ${userId}:`, error);
+    }
+  }
+
+  return dueUserIds.length;
+};
+
 // Get active subscription status with full plan details
 exports.getUserSubscriptionStatus = async (userId) => {
   let queryUserId = userId;
@@ -44,9 +151,25 @@ exports.getUserSubscriptionStatus = async (userId) => {
     if (user) queryUserId = user._id;
   }
 
-  let subscription = await UserSubscription.findOne({ userId: queryUserId })
+  await activateDuePaidSubscriptionForUser(queryUserId);
+
+  let subscription = await UserSubscription.findOne({
+    userId: queryUserId,
+    status: { $in: ["active", "expired", "cancelled"] }
+  })
     .sort({ createdAt: -1 })
     .populate("planId");
+
+  if (!subscription) {
+    subscription = await UserSubscription.findOne({
+      userId: queryUserId,
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success"
+    })
+      .sort({ createdAt: -1 })
+      .populate("planId");
+  }
 
   if (!subscription) {
     const userDoc = await User.findById(queryUserId);
@@ -83,9 +206,14 @@ exports.getUserSubscriptionStatus = async (userId) => {
   const endDate = new Date(subscription.endDate);
 
   const diffMs = endDate - now;
-  const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+  const isScheduled = subscription.activationScheduled && subscription.status === "pending";
+  const daysLeft = isScheduled ? 0 : Math.ceil(diffMs / (1000 * 60 * 60 * 24));
 
-  const isExpired = diffMs <= 0;
+  const isExpired = !isScheduled && (
+    diffMs <= 0 ||
+    subscription.status === "expired" ||
+    subscription.status === "cancelled"
+  );
 
   const rawKey =
     subscription.planName ||
@@ -120,11 +248,12 @@ exports.getUserSubscriptionStatus = async (userId) => {
     startDate: subscription.startDate,
     endDate: subscription.endDate,
     daysLeft: isExpired ? 0 : daysLeft,
-    status: isExpired ? "expired" : "active",
+    status: isScheduled ? "pending" : isExpired ? "expired" : "active",
     amountPaid: subscription.amountPaid,
     paymentId: subscription.paymentId || null,
     paymentStatus: subscription.paymentStatus || (isTrial ? "free_trial" : "success"),
     isTrial: isTrial,
+    activationScheduled: isScheduled,
     trialDaysLeft: isTrial ? (isExpired ? 0 : daysLeft) : 0,
     purchasedAddons: subscription.purchasedAddons || [],
     unlockedFields: subscription.unlockedFields || [],
@@ -362,24 +491,7 @@ exports.updateUserSubscriptionPlan = async ({ userId, email, planName, planCateg
 
     // Update existing user cards in DB to remove trial status and align with upgraded plan
     try {
-      const userObj = await User.findById(queryUserId);
-      const userEmailStr = (userObj?.email || email || "").trim().toLowerCase();
-
-      const queryFilters = [{ userId: queryUserId }, { createdBy: queryUserId }];
-      if (userEmailStr) {
-        queryFilters.push({ email: userEmailStr });
-        queryFilters.push({ userEmail: userEmailStr });
-      }
-
-      await Card.updateMany(
-        { $or: queryFilters },
-        { 
-          $set: { 
-            isTrialCard: false,
-            cardType: master.name
-          } 
-        }
-      );
+      await syncUserCardsToPlan(queryUserId, master.name, email);
     } catch (cardUpdateErr) {
       console.warn("Notice: could not update cards on plan switch:", cardUpdateErr);
     }
@@ -396,6 +508,69 @@ exports.updateUserSubscriptionPlan = async ({ userId, email, planName, planCateg
       success: false,
       message: error.message
     };
+  }
+};
+
+exports.updateTrialPlanSelection = async ({ userId, planName, billingCycle = "monthly", selectedAddons = [] }) => {
+  try {
+    if (!userId || !planName) {
+      return { success: false, message: "User and plan are required" };
+    }
+
+    let trialSubscription = await UserSubscription.findOne({ userId }).sort({ createdAt: -1 });
+    if (!trialSubscription) {
+      await exports.getUserSubscriptionStatus(userId);
+      trialSubscription = await UserSubscription.findOne({ userId }).sort({ createdAt: -1 });
+    }
+
+    if (
+      !trialSubscription ||
+      trialSubscription.paymentStatus !== "free_trial" ||
+      !["active", "expired"].includes(trialSubscription.status)
+    ) {
+      return {
+        success: false,
+        message: "No eligible free trial was found. Please choose a plan to purchase."
+      };
+    }
+
+    const canonicalKey = normalizePlanKey(planName);
+    const master = MASTER_PLANS[canonicalKey] || MASTER_PLANS.personal;
+    const durationCycle = billingCycle === "yearly" ? "yearly" : "monthly";
+    const plan = await Plan.findOne({
+      $or: [
+        { name: new RegExp(`^${master.name}$`, "i") },
+        { displayName: new RegExp(`^${master.displayName}$`, "i") }
+      ],
+      duration: durationCycle
+    });
+
+    const sanitizedAddons = Array.isArray(selectedAddons)
+      ? [...new Set(selectedAddons.map(addon => String(addon).toLowerCase().trim()).filter(Boolean))]
+      : [];
+    const trialExpired = new Date(trialSubscription.endDate) <= new Date();
+
+    trialSubscription.planId = plan ? plan._id : undefined;
+    trialSubscription.planName = master.name;
+    trialSubscription.planCategory = plan?.category || master.category;
+    trialSubscription.duration = durationCycle;
+    trialSubscription.purchasedAddons = sanitizedAddons;
+    trialSubscription.amountPaid = 0;
+    trialSubscription.paymentStatus = "free_trial";
+    trialSubscription.status = trialExpired ? "expired" : "active";
+    await trialSubscription.save();
+
+    return {
+      success: true,
+      trialExpired,
+      subscription: trialSubscription,
+      message: trialExpired
+        ? "Your free trial has expired. Complete checkout to activate your plan."
+        : "Your plan and add-ons are saved for your free trial."
+    };
+  } catch (error) {
+    console.error("Error saving free-trial plan selection:", error);
+    return { success: false, message: error.message || "Could not save your plan selection" };
   }
 };
 
@@ -422,6 +597,14 @@ exports.checkUserSubscriptionActive = async (userIdOrEmail) => {
     }
 
     if (statusObj.status === "expired" || statusObj.daysLeft <= 0) {
+      if (statusObj.activationScheduled) {
+        return {
+          active: false,
+          reason: "pending",
+          message: "Your paid plan is scheduled to start after your free trial.",
+          subscription: statusObj
+        };
+      }
       return {
         active: false,
         reason: "expired",
