@@ -56,7 +56,6 @@ exports.createSubscriptionOrder = async (req, res) => {
       planId,
       planName,
       billingCycle = "monthly",
-      amount,
       selectedAddons = []
     } = req.body;
     const userId = req.user.id;
@@ -73,7 +72,6 @@ exports.createSubscriptionOrder = async (req, res) => {
       userId,
       selectedAddons,
       billingCycle,
-      amount,
       planName
     );
 
@@ -159,9 +157,7 @@ exports.verifyAndActivate = async (req, res) => {
       razorpay_signature,
       planId,
       planName,
-      duration,
-      amountPaid,
-      selectedAddons = []
+      duration
     } = req.body;
 
     const userId = req.user.id;
@@ -180,9 +176,7 @@ exports.verifyAndActivate = async (req, res) => {
       userId,
       planId,
       planName,
-      duration,
-      amountPaid,
-      selectedAddons
+      duration
     );
 
     if (!result.success) {
@@ -192,6 +186,7 @@ exports.verifyAndActivate = async (req, res) => {
     res.status(200).json({
       success: true,
       message: result.message,
+      activationScheduled: result.activationScheduled,
       subscription: result.subscription,
       planDetails: result.planDetails
     });

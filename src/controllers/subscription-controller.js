@@ -4,7 +4,8 @@ const {
   getUserSubscriptionHistory,
   canUserSubscribe,
   getUserPlanDetailsByUserId,
-  updateUserSubscriptionPlan
+  updateUserSubscriptionPlan,
+  updateTrialPlanSelection
 } = require("../services/subscription-service");
 
 // Your existing function - unchanged
@@ -169,6 +170,32 @@ exports.updateUserPlan = async (req, res) => {
   }
 };
 
+exports.saveTrialPlanSelection = async (req, res) => {
+  try {
+    if (!req.user || !req.user.id) {
+      return res.status(401).json({
+        success: false,
+        message: "User not authenticated",
+      });
+    }
+
+    const { planName, billingCycle, selectedAddons = [] } = req.body;
+    const result = await updateTrialPlanSelection({
+      userId: req.user.id,
+      planName,
+      billingCycle,
+      selectedAddons,
+    });
+
+    return res.status(result.success ? 200 : 400).json(result);
+  } catch (error) {
+    console.error("Save Trial Plan Selection Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Could not save your trial plan",
+    });
+  }
+};
 
 
 

@@ -4,6 +4,8 @@ const SubscriptionPlanSchema = new mongoose.Schema(
   {
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     planId: { type: mongoose.Schema.Types.ObjectId, ref: "Plan", required: true },
+    planName: { type: String, trim: true },
+    duration: { type: String, enum: ["monthly", "yearly"] },
 
     selectedPrice: { type: Number, required: true },
     selectedDurationDays: { type: Number, required: true },

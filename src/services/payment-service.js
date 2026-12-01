@@ -4,13 +4,16 @@ const Plan = require("../models/plan.model");
 const Addon = require("../models/addon.model");
 const SubscriptionPlan = require("../models/subscriptionPlan.model");
 const UserSubscription = require("../models/user-subscription.model");
-const Card = require("../models/card.model");
+const {
+  getUserSubscriptionStatus,
+  syncUserCardsToPlan
+} = require("./subscription-service");
 
 const mongoose = require("mongoose");
 
 // Helper function to calculate dates
-const calculateDates = (durationDays) => {
-  const startDate = new Date();
+const calculateDates = (durationDays, startsAt = new Date()) => {
+  const startDate = new Date(startsAt);
   const endDate = new Date(startDate);
   endDate.setDate(endDate.getDate() + durationDays);
   return { startDate, endDate };
@@ -102,11 +105,23 @@ exports.createOrderWithSubscription = async (
   userId,
   selectedAddons = [],
   billingCycle = "monthly",
-  clientAmount = null,
   planName = null
 ) => {
   try {
     const isYearly = (billingCycle === "yearly");
+
+    const alreadyScheduled = await UserSubscription.findOne({
+      userId,
+      activationScheduled: true,
+      status: "pending",
+      paymentStatus: "success"
+    });
+    if (alreadyScheduled) {
+      return {
+        success: false,
+        message: "A paid plan is already scheduled to start after your free trial."
+      };
+    }
 
     // Clean plan name if a prefixed ID like 'plan_Business_yearly_1' was passed
     let cleanPlanName = planName;
@@ -170,9 +185,9 @@ exports.createOrderWithSubscription = async (
 
     // Calculate add-on prices and collect unlocked fields
     let addonTotal = 0;
-    const normalizedAddonKeys = (selectedAddons || [])
-      .map(a => String(a).toLowerCase().trim())
-      .filter(Boolean);
+    const normalizedAddonKeys = Array.isArray(selectedAddons)
+      ? [...new Set(selectedAddons.map(a => String(a).toLowerCase().trim()).filter(Boolean))]
+      : [];
     const unlockedFieldsSet = new Set(plan.allowedFields || []);
 
     // Try finding in DB, with fallback to static catalog
@@ -212,6 +227,8 @@ exports.createOrderWithSubscription = async (
       } else if (staticMeta) {
         price = isYearly ? staticMeta.yearlyPrice : staticMeta.price;
         unlocked = staticMeta.unlockedFields || [];
+      } else {
+        throw new Error(`Unsupported add-on: ${key}`);
       }
 
       addonTotal += price;
@@ -219,15 +236,11 @@ exports.createOrderWithSubscription = async (
     }
 
     const basePlanPrice = isYearly
-      ? (plan.yearlyPrice || (plan.duration === "yearly" ? plan.price : (plan.price * 9)))
-      : (plan.monthlyPrice || (plan.duration === "monthly" ? plan.price : plan.price));
+      ? (plan.yearlyPrice || (plan.duration === "yearly" ? plan.price : masterMeta.yearlyPrice))
+      : (plan.monthlyPrice || (plan.duration === "monthly" ? plan.price : masterMeta.monthlyPrice));
 
     const computedFinalPrice = basePlanPrice + addonTotal;
-
-    // If client supplied recalculation amount (> 0), honor it; otherwise use computed price
-    const finalPrice = (clientAmount && Number(clientAmount) > 0)
-      ? Number(clientAmount)
-      : computedFinalPrice;
+    const finalPrice = computedFinalPrice;
 
     // Create Razorpay order for the FULL AMOUNT (base plan + add-ons) in paise
     const order = await razorpay.orders.create({
@@ -248,11 +261,16 @@ exports.createOrderWithSubscription = async (
     });
 
     // Create SubscriptionPlan record
+    const selectedDurationDays = isYearly
+      ? (plan.durationDays > 30 ? plan.durationDays : 365)
+      : (plan.durationDays || 30);
     const subscriptionPlan = new SubscriptionPlan({
       userId: userId,
       planId: plan._id,
+      planName: plan.name,
+      duration: isYearly ? "yearly" : "monthly",
       selectedPrice: finalPrice,
-      selectedDurationDays: plan.durationDays || (isYearly ? 365 : 30),
+      selectedDurationDays,
       status: "pending",
       razorpayOrderId: order.id,
       paymentStatus: "pending",
@@ -332,9 +350,7 @@ exports.verifyAndActivateSubscription = async (
   userId,
   planId,
   planName = null,
-  duration = null,
-  amountPaid = null,
-  selectedAddons = []
+  duration = null
 ) => {
   try {
     // Verify payment signature
@@ -354,8 +370,76 @@ exports.verifyAndActivateSubscription = async (
       };
     }
 
+    const alreadyActivated = await UserSubscription.findOne({
+      razorpayOrderId: razorpay_order_id,
+      userId
+    });
+    if (alreadyActivated) {
+      if (alreadyActivated.paymentId !== razorpay_payment_id) {
+        return {
+          success: false,
+          isValid: false,
+          message: "This order is already associated with another payment."
+        };
+      }
+
+      const completedOrder = await SubscriptionPlan.findOne({
+        razorpayOrderId: razorpay_order_id,
+        userId
+      });
+      if (completedOrder && completedOrder.status === "pending") {
+        completedOrder.status = "completed";
+        completedOrder.paymentStatus = "success";
+        completedOrder.transactionId = razorpay_payment_id;
+        await completedOrder.save();
+      }
+
+      if (alreadyActivated.status === "active") {
+        try {
+          await syncUserCardsToPlan(userId, alreadyActivated.planName);
+        } catch (cardErr) {
+          console.warn("Could not update card trial status upon payment retry:", cardErr);
+        }
+      }
+
+      const scheduled = Boolean(alreadyActivated.activationScheduled && alreadyActivated.status === "pending");
+      return {
+        success: true,
+        isValid: true,
+        activationScheduled: scheduled,
+        message: scheduled
+          ? "Payment verified. Your paid plan will start after your 7-day free trial."
+          : "Payment verified and subscription activated successfully",
+        subscription: alreadyActivated,
+        planDetails: {
+          duration: alreadyActivated.duration,
+          startDate: alreadyActivated.startDate,
+          endDate: alreadyActivated.endDate
+        }
+      };
+    }
+
+    const subscriptionPlan = await SubscriptionPlan.findOne({
+      razorpayOrderId: razorpay_order_id,
+      userId,
+      status: "pending",
+      paymentStatus: "pending"
+    });
+
+    if (!subscriptionPlan) {
+      return {
+        success: false,
+        isValid: false,
+        message: "No pending subscription order was found for this account"
+      };
+    }
+
+    const savedPlan = await Plan.findById(subscriptionPlan.planId);
+    const savedPlanName = subscriptionPlan.planName || savedPlan?.name || planName;
+    const savedDuration = subscriptionPlan.duration || duration || savedPlan?.duration || "monthly";
+
     // Clean plan name if string like 'plan_Business_yearly_1' was passed
-    let cleanPlanName = planName;
+    let cleanPlanName = savedPlanName;
     if (!cleanPlanName && typeof planId === "string") {
       if (planId.startsWith("plan_")) {
         cleanPlanName = planId.replace(/^plan_/, "").split("_")[0];
@@ -368,75 +452,55 @@ exports.verifyAndActivateSubscription = async (
     const masterMeta = MASTER_PLANS_MAP[canonicalKey] || MASTER_PLANS_MAP.business;
 
     // Get plan details safely (support ObjectId or plan name)
-    let plan = null;
-    if (mongoose.Types.ObjectId.isValid(planId)) {
-      plan = await Plan.findById(planId);
-    }
+    let plan = savedPlan;
     if (!plan && masterMeta) {
       plan = await Plan.findOne({
         $or: [
           { name: new RegExp(`^${masterMeta.name}$`, "i") },
           { displayName: new RegExp(`^${masterMeta.displayName}$`, "i") }
-        ]
+        ],
+        duration: savedDuration
       });
     }
     if (!plan) {
-      const anyDbPlan = await Plan.findOne();
-      const fallbackId = anyDbPlan?._id || new mongoose.Types.ObjectId();
       plan = {
-        _id: fallbackId,
+        _id: subscriptionPlan.planId,
         name: masterMeta.name,
         displayName: masterMeta.displayName,
         category: masterMeta.category,
         categoryGroup: masterMeta.categoryGroup,
-        duration: duration || "monthly",
-        durationDays: duration === "yearly" ? 365 : 30,
-        price: duration === "yearly" ? masterMeta.yearlyPrice : masterMeta.monthlyPrice
+        duration: savedDuration,
+        durationDays: subscriptionPlan.selectedDurationDays || (savedDuration === "yearly" ? 365 : 30),
+        price: subscriptionPlan.selectedPrice
       };
     }
 
     // Calculate dates
-    const { startDate, endDate } = calculateDates(plan.durationDays || (duration === "yearly" ? 365 : 30));
+    const durationDays = subscriptionPlan.selectedDurationDays || plan.durationDays || (savedDuration === "yearly" ? 365 : 30);
+    const now = new Date();
+    await getUserSubscriptionStatus(userId);
+    const activeTrial = await UserSubscription.findOne({
+      userId,
+      status: "active",
+      paymentStatus: "free_trial",
+      endDate: { $gt: now }
+    }).sort({ createdAt: -1 });
+    const startDate = activeTrial ? new Date(activeTrial.endDate) : now;
+    const activationScheduled = startDate > now;
+    const { startDate: subscriptionStartDate, endDate } = calculateDates(durationDays, startDate);
 
-    // Update SubscriptionPlan (or create if order was created via fallback route)
-    let subscriptionPlan = await SubscriptionPlan.findOneAndUpdate(
-      {
-        razorpayOrderId: razorpay_order_id,
-      },
-      {
-        userId: userId,
-        status: "completed",
-        paymentStatus: "success",
-        transactionId: razorpay_payment_id
-      },
-      { new: true }
-    );
-
-    if (!subscriptionPlan) {
-      subscriptionPlan = await SubscriptionPlan.create({
-        userId: userId,
-        planId: plan._id,
-        selectedPrice: amountPaid ? Number(amountPaid) : (plan.price || 500),
-        selectedDurationDays: plan.durationDays || (duration === "yearly" ? 365 : 30),
-        status: "completed",
-        razorpayOrderId: razorpay_order_id,
-        paymentStatus: "success",
-        transactionId: razorpay_payment_id,
-        purchasedAddons: Array.isArray(selectedAddons) ? selectedAddons : []
-      });
+    if (!activationScheduled) {
+      await UserSubscription.updateMany(
+        {
+          userId: userId,
+          status: "active"
+        },
+        {
+          status: "expired",
+          endDate: now
+        }
+      );
     }
-
-    // Expire old active subscriptions
-    await UserSubscription.updateMany(
-      {
-        userId: userId,
-        status: "active"
-      },
-      {
-        status: "expired",
-        endDate: new Date()
-      }
-    );
 
     // Create new UserSubscription
     const userSubscription = new UserSubscription({
@@ -445,61 +509,48 @@ exports.verifyAndActivateSubscription = async (
       subscriptionPlanId: subscriptionPlan._id,
       planName: masterMeta.name || plan.name,
       planCategory: masterMeta.category || plan.categoryGroup || plan.category,
-      duration: duration || plan.duration || "monthly",
-      startDate: startDate,
+      duration: savedDuration,
+      startDate: subscriptionStartDate,
       endDate: endDate,
       paymentId: razorpay_payment_id,
-      amountPaid: (amountPaid ? Number(amountPaid) : (subscriptionPlan.selectedPrice || plan.price)),
-      status: "active",
+      amountPaid: subscriptionPlan.selectedPrice,
+      status: activationScheduled ? "pending" : "active",
+      activationScheduled,
       paymentStatus: "success",
       razorpayOrderId: razorpay_order_id,
       razorpaySignature: razorpay_signature,
-      purchasedAddons: (subscriptionPlan.purchasedAddons && subscriptionPlan.purchasedAddons.length > 0)
-        ? subscriptionPlan.purchasedAddons
-        : (selectedAddons || []),
+      purchasedAddons: subscriptionPlan.purchasedAddons,
       unlockedFields: subscriptionPlan.unlockedFields || []
     });
 
     await userSubscription.save();
 
-    // Mark all existing cards of the user as non-trial upon payment activation
-    try {
-      const User = require("../models/user.model");
-      const userObj = await User.findById(userId);
-      const userEmail = userObj?.email?.toLowerCase()?.trim();
+    subscriptionPlan.status = "completed";
+    subscriptionPlan.paymentStatus = "success";
+    subscriptionPlan.transactionId = razorpay_payment_id;
+    await subscriptionPlan.save();
 
-      const queryFilters = [{ createdBy: userId }];
-      if (mongoose.Types.ObjectId.isValid(userId)) {
-        queryFilters.push({ createdBy: new mongoose.Types.ObjectId(userId) });
+    if (!activationScheduled) {
+      try {
+        await syncUserCardsToPlan(userId, masterMeta.name || plan.name);
+      } catch (cardErr) {
+        console.warn("Could not update card trial status upon payment:", cardErr);
       }
-      if (userEmail) {
-        queryFilters.push({ email: userEmail });
-        queryFilters.push({ email: new RegExp(`^${userEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
-      }
-
-      await Card.updateMany(
-        { $or: queryFilters },
-        {
-          $set: {
-            isTrialCard: false,
-            cardType: masterMeta.name || plan.name
-          }
-        }
-      );
-    } catch (cardErr) {
-      console.warn("Could not update card trial status upon payment:", cardErr);
     }
 
     return {
       success: true,
       isValid: true,
-      message: "Payment verified and subscription activated successfully",
+      activationScheduled,
+      message: activationScheduled
+        ? "Payment verified. Your paid plan will start after your 7-day free trial."
+        : "Payment verified and subscription activated successfully",
       subscription: userSubscription,
       planDetails: {
         category: plan.category,
         duration: plan.duration,
         price: plan.price,
-        startDate: startDate,
+        startDate: subscriptionStartDate,
         endDate: endDate,
         durationDays: plan.durationDays
       }
