@@ -2,8 +2,6 @@
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const User = require("../models/user.model");
-const Plan = require("../models/plan.model");
-const UserSubscription = require("../models/user-subscription.model");
 // Allowed roles (if needed elsewhere)
 const allowedRoles = ["admin", "partner", "franchise", "customer"];
 
@@ -18,8 +16,8 @@ exports.isValidPassword = (password) =>
   /\d/.test(password) &&
   /[!@#$%^&*(),.?":{}|<>]/.test(password);
 
-// Create user & initialize subscription with selected plan and addons
-exports.createUser = async ({ email, password, selectedPlan, selectedAddons = [], billingCycle = "monthly", createdBy = null, name = null, firstName = null, lastName = null }) => {
+// Create the account without activating a subscription.
+exports.createUser = async ({ email, password, selectedPlan, createdBy = null, name = null, firstName = null, lastName = null }) => {
   try {
     const cleanEmail = email.trim().toLowerCase();
 
@@ -62,74 +60,9 @@ exports.createUser = async ({ email, password, selectedPlan, selectedAddons = []
       role: selectedPlan ? "customer" : "customer",
       isActive: true,
       registrationComplete: true, // TEMPORARY: allows user to login directly
+      onboardingStep: selectedPlan ? "plan" : "identity",
       createdBy: createdBy || null,
     });
-
-    // Initialize 7-Day Free Trial UserSubscription upon registration for ALL new users
-    try {
-      const planToUse = selectedPlan || "Personal";
-      const normalizePlanKey = (raw = "") => {
-        if (!raw) return "Personal";
-        const cleaned = String(raw).replace(/[\s\-_]/g, '').toLowerCase();
-        if (cleaned.includes("miniwebsite") || cleaned.includes("website")) return "MiniWebsite";
-        if (cleaned.includes("team")) return "Team";
-        if (cleaned.includes("corporate")) return "CorporateBusiness";
-        if (cleaned.includes("multiactivit") || cleaned.includes("multi")) return "EntrepreneurialsMulti";
-        if (cleaned.includes("entrepreneur")) return "Entrepreneurials";
-        if (cleaned.includes("professionalpro")) return "ProfessionalPro";
-        if (cleaned.includes("workingprofessional") || cleaned.includes("working")) return "Business";
-        if (cleaned.includes("professional")) return "Professionals";
-        if (cleaned.includes("serviceprovider") || cleaned.includes("businesspremium") || cleaned.includes("premium")) return "BusinessPremium";
-        if (cleaned.includes("business")) return "Business";
-        if (cleaned.includes("personal") || cleaned.includes("individual")) return "Personal";
-        return "Personal";
-      };
-
-      const canonicalPlan = normalizePlanKey(planToUse);
-      const cycle = billingCycle === "yearly" ? "yearly" : "monthly";
-      let plan = await Plan.findOne({
-        $or: [
-          { name: new RegExp(`^${canonicalPlan}$`, "i") },
-          { displayName: new RegExp(`^${planToUse}$`, "i") }
-        ],
-        duration: cycle
-      });
-
-      if (!plan) {
-        plan = await Plan.findOne({
-          $or: [
-            { name: new RegExp(`^${canonicalPlan}$`, "i") },
-            { displayName: new RegExp(`^${planToUse}$`, "i") }
-          ]
-        });
-      }
-
-      const startDate = new Date();
-      const endDate = new Date(startDate.getTime() + 7 * 24 * 60 * 60 * 1000); // 7-day free trial
-
-      const sanitizedAddons = Array.isArray(selectedAddons)
-        ? selectedAddons.map(a => String(a).toLowerCase().trim())
-        : [];
-
-      await UserSubscription.create({
-        userId: user._id,
-        planId: plan ? plan._id : null,
-        planName: plan ? plan.name : planToUse,
-        planCategory: plan ? plan.category : planToUse.toLowerCase(),
-        duration: cycle,
-        startDate,
-        endDate,
-        paymentStatus: "free_trial",
-        status: "active",
-        amountPaid: 0,
-        purchasedAddons: sanitizedAddons,
-        unlockedFields: []
-      });
-
-      console.log(`UserSubscription 7-day trial initialized for user ${user.email} (${planToUse}) - Ends: ${endDate.toISOString()}`);
-    } catch (subErr) {
-      console.error("Failed to initialize UserSubscription upon registration:", subErr);
-    }
 
     return user;
   } catch (error) {

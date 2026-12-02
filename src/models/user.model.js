@@ -50,6 +50,11 @@ const userSchema = new mongoose.Schema(
     // Account Status
     isActive: { type: Boolean, default: true },
     registrationComplete: { type: Boolean, default: false },
+    onboardingStep: {
+      type: String,
+      enum: ["identity", "plan", "invoice", "completed"],
+    },
+    pendingOnboardingInvoice: { type: mongoose.Schema.Types.Mixed, default: null },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
 
     // Metadata

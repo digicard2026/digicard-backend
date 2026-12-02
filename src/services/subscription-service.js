@@ -218,34 +218,36 @@ exports.getUserSubscriptionStatus = async (userId) => {
   }
 
   if (!subscription) {
-    const userDoc = await User.findById(queryUserId);
-    if (userDoc) {
-      // Calculate 7-day trial from user's registration date
-      const regDate = userDoc.createdAt ? new Date(userDoc.createdAt) : new Date();
-      const trialEndDate = new Date(regDate.getTime() + 7 * 24 * 60 * 60 * 1000);
-      const isPastTrial = new Date() > trialEndDate;
-
-      subscription = await UserSubscription.create({
-        userId: userDoc._id,
-        planName: "Personal",
-        planCategory: "personal",
-        duration: "monthly",
-        startDate: regDate,
-        endDate: trialEndDate,
-        paymentStatus: "free_trial",
-        status: isPastTrial ? "expired" : "active",
-        amountPaid: 0,
-        purchasedAddons: [],
-        unlockedFields: []
-      });
-    } else {
-      return {
-        hasSubscription: false,
-        status: "expired",
-        daysLeft: 0,
-        message: "No subscription found",
-      };
-    }
+    return {
+      hasSubscription: false,
+      planId: null,
+      planName: null,
+      planType: null,
+      planDisplayName: null,
+      planCategory: null,
+      price: 0,
+      subscriptionPlanId: null,
+      startDate: null,
+      endDate: null,
+      daysLeft: 0,
+      status: "inactive",
+      amountPaid: 0,
+      paymentId: null,
+      paymentStatus: null,
+      isTrial: false,
+      activationScheduled: false,
+      hasScheduledPaidPlan: false,
+      scheduledPlanName: null,
+      trialPlanLocked: false,
+      lockedPlanName: null,
+      lockedAddons: [],
+      scheduledPlan: null,
+      trialDaysLeft: 0,
+      purchasedAddons: [],
+      unlockedFields: [],
+      plan: null,
+      message: "No subscription found",
+    };
   }
 
   const endDate = new Date(subscription.endDate);
@@ -613,12 +615,58 @@ exports.updateTrialPlanSelection = async ({ userId, planName, billingCycle = "mo
       status: { $in: ["active", "expired"] }
     }).sort({ createdAt: -1 });
     if (!trialSubscription) {
-      await exports.getUserSubscriptionStatus(userId);
-      trialSubscription = await UserSubscription.findOne({
-        userId,
+      const previousSubscription = await UserSubscription.findOne({ userId });
+      if (previousSubscription) {
+        return {
+          success: false,
+          message: "No eligible free trial was found. Please choose a plan to purchase."
+        };
+      }
+
+      const user = await User.findById(userId);
+      if (!user) {
+        return { success: false, message: "User not found." };
+      }
+
+      const canonicalKey = normalizePlanKey(planName);
+      const master = MASTER_PLANS[canonicalKey] || MASTER_PLANS.personal;
+      const durationCycle = billingCycle === "yearly" ? "yearly" : "monthly";
+      const sanitizedAddons = Array.isArray(selectedAddons)
+        ? [...new Set(selectedAddons.map(addon => String(addon).toLowerCase().trim()).filter(Boolean))]
+        : [];
+      const plan = await Plan.findOne({
+        $or: [
+          { name: new RegExp(`^${master.name}$`, "i") },
+          { displayName: new RegExp(`^${master.displayName}$`, "i") }
+        ],
+        duration: durationCycle
+      });
+
+      const startDate = new Date();
+      const endDate = new Date(startDate.getTime() + 7 * 24 * 60 * 60 * 1000);
+      const createdTrial = await UserSubscription.create({
+        userId: user._id,
+        planId: plan?._id || null,
+        planName: master.name,
+        planCategory: plan?.category || master.category,
+        duration: durationCycle,
+        startDate,
+        endDate,
         paymentStatus: "free_trial",
-        status: { $in: ["active", "expired"] }
-      }).sort({ createdAt: -1 });
+        status: "active",
+        amountPaid: 0,
+        purchasedAddons: sanitizedAddons,
+        unlockedFields: [],
+        trialPlanLocked: true
+      });
+
+      return {
+        success: true,
+        trialExpired: false,
+        trialPlanLocked: true,
+        subscription: createdTrial,
+        message: "Your selected plan and add-ons are saved for your free trial."
+      };
     }
 
     if (

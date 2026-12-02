@@ -500,13 +500,6 @@ exports.verifyAndActivateSubscription = async (
     const durationDays = subscriptionPlan.selectedDurationDays || plan.durationDays || (savedDuration === "yearly" ? 365 : 30);
     const now = new Date();
     await getUserSubscriptionStatus(userId);
-    const activeTrial = await UserSubscription.findOne({
-      userId,
-      status: "active",
-      paymentStatus: "free_trial",
-      endDate: { $gt: now }
-    }).sort({ createdAt: -1 });
-
     const existingScheduledPlan = await UserSubscription.findOne({
       userId,
       activationScheduled: true,
@@ -519,6 +512,32 @@ exports.verifyAndActivateSubscription = async (
         isValid: false,
         message: "A paid plan has already been scheduled for this trial. If this payment was charged, contact support."
       };
+    }
+
+    let activeTrial = await UserSubscription.findOne({
+      userId,
+      status: "active",
+      paymentStatus: "free_trial",
+      endDate: { $gt: now }
+    }).sort({ createdAt: -1 });
+
+    if (!activeTrial && !(await UserSubscription.exists({ userId }))) {
+      const trialEndDate = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+      activeTrial = await UserSubscription.create({
+        userId,
+        planId: plan._id || null,
+        planName: masterMeta.name || plan.name,
+        planCategory: masterMeta.category || plan.categoryGroup || plan.category,
+        duration: savedDuration,
+        startDate: now,
+        endDate: trialEndDate,
+        paymentStatus: "free_trial",
+        status: "active",
+        amountPaid: 0,
+        purchasedAddons: subscriptionPlan.purchasedAddons || [],
+        unlockedFields: subscriptionPlan.unlockedFields || [],
+        trialPlanLocked: false
+      });
     }
 
     if (activeTrial) {
