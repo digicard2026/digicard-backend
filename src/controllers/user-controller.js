@@ -74,12 +74,10 @@ const FRONTEND_URL = process.env.FRONTEND_URL || "";
 // };
 
 
-const UserSubscription = require("../models/user-subscription.model");
-
 // -------------------- SIGN UP --------------------
 exports.signUp = async (req, res) => {
   try {
-    const { email, password, confirmPassword, selectedPlan, selectedAddons, billingCycle, createdBy } = req.body;
+    const { email, password, confirmPassword, selectedPlan, createdBy } = req.body;
 
     if (!email || !password || !confirmPassword)
       return res.status(400).json({ error: "Email, password, and confirm password are required." });
@@ -96,8 +94,8 @@ exports.signUp = async (req, res) => {
     if (password !== confirmPassword)
       return res.status(400).json({ error: "Passwords do not match." });
 
-    // createUser service handles duplicate email, password hashing, createdBy attribution, and subscription initialization
-    const user = await createUser({ email, password, selectedPlan, selectedAddons, billingCycle, createdBy });
+    // createUser service handles duplicate email, password hashing, and createdBy attribution
+    const user = await createUser({ email, password, selectedPlan, createdBy });
 
     // Generate JWT auth token for instant authenticated session
     const token = jwt.sign(
@@ -134,18 +132,21 @@ exports.signUp = async (req, res) => {
       email: user.email,
       role: user.role || "customer",
       registrationComplete: user.registrationComplete || true,
+      onboardingStep: user.onboardingStep || null,
       message: "User registered successfully.",
       data: {
         _id: user._id,
         email: user.email,
         role: user.role,
         registrationComplete: user.registrationComplete,
+        onboardingStep: user.onboardingStep || null,
       },
       user: {
         _id: user._id,
         email: user.email,
         role: user.role,
         registrationComplete: user.registrationComplete,
+        onboardingStep: user.onboardingStep || null,
       },
     });
   } catch (err) {
@@ -239,29 +240,6 @@ exports.verifyEmail = async (req, res) => {
     user.isEmailVerified = true;
     user.verificationToken = null;
     await user.save();
-
-    /**
-     * 🔑 Only create free trial for CUSTOMER users
-     */
-    if (user.role === "customer") {
-      const existingSubscription = await UserSubscription.findOne({ userId: user._id });
-
-      if (!existingSubscription) {
-        const trialStart = new Date();
-        const trialEnd = new Date();
-        trialEnd.setDate(trialEnd.getDate() + 7);
-
-        await UserSubscription.create({
-          userId: user._id,
-          planId: null,
-          subscriptionPlanId: null,
-          startDate: trialStart,
-          endDate: trialEnd,
-          amountPaid: 0,
-          status: "active",
-        });
-      }
-    }
 
     return res.status(200).json({
       message: "🎉 Email verified successfully.",
@@ -374,6 +352,8 @@ exports.verifyUser = async (req, res) => {
       email: user.email,
       role: user.role || null,
       registrationComplete: user.registrationComplete || false,
+      onboardingStep: user.onboardingStep || null,
+      pendingOnboardingInvoice: user.pendingOnboardingInvoice || null,
       message: "Login successful",
     });
 
@@ -451,6 +431,101 @@ exports.resetPassword = async (req, res) => {
   } catch (err) {
     console.error("Reset password error:", err);
     res.status(500).json({ error: "Internal Server Error" });
+  }
+};
+
+exports.markIdentitySelected = async (req, res) => {
+  try {
+    if (!req.user || !req.user.id) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: { onboardingStep: "plan" } },
+      { new: true }
+    );
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    return res.status(200).json({ success: true, onboardingStep: user.onboardingStep });
+  } catch (error) {
+    console.error("Could not save identity selection:", error);
+    return res.status(500).json({ success: false, message: "Could not save onboarding progress." });
+  }
+};
+
+exports.saveOnboardingInvoice = async (req, res) => {
+  try {
+    if (!req.user || !req.user.id) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+
+    const invoice = req.body && req.body.invoice;
+    const basePrice = Number(invoice && invoice.basePrice);
+    const totalPrice = Number(invoice && invoice.totalPrice);
+    if (
+      !invoice ||
+      typeof invoice.planName !== "string" ||
+      !invoice.planName.trim() ||
+      !Number.isFinite(basePrice) ||
+      basePrice < 0 ||
+      !Number.isFinite(totalPrice) ||
+      totalPrice < 0 ||
+      !Array.isArray(invoice.addons)
+    ) {
+      return res.status(400).json({ success: false, message: "A valid plan invoice is required." });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    const pendingOnboardingInvoice = {
+      planName: invoice.planName.trim(),
+      billingCycle: invoice.billingCycle === "yearly" ? "yearly" : "monthly",
+      basePrice,
+      addons: invoice.addons,
+      totalPrice,
+      userEmail: user.email,
+    };
+    user.onboardingStep = "invoice";
+    user.pendingOnboardingInvoice = pendingOnboardingInvoice;
+    await user.save();
+
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error("Could not save onboarding invoice:", error);
+    return res.status(500).json({ success: false, message: "Could not save your plan invoice." });
+  }
+};
+
+exports.markOnboardingCompleted = async (req, res) => {
+  try {
+    if (!req.user || !req.user.id) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      {
+        $set: { onboardingStep: "completed" },
+        $unset: { pendingOnboardingInvoice: 1 },
+      },
+      { new: true }
+    );
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    return res.status(200).json({ success: true, onboardingStep: user.onboardingStep });
+  } catch (error) {
+    console.error("Could not save onboarding completion:", error);
+    return res.status(500).json({ success: false, message: "Could not save onboarding progress." });
   }
 };
 
@@ -579,28 +654,13 @@ exports.autoCreateUserForCard = async (req, res) => {
       const randomPassword = crypto.randomBytes(6).toString("hex"); // temp password
       user = await createUser({ email, password: randomPassword, selectedPlan });
 
-      // create free trial
-      const trialStart = new Date();
-      const trialEnd = new Date();
-      trialEnd.setDate(trialEnd.getDate() + 7);
-
-      await UserSubscription.create({
-        userId: user._id,
-        planId: null,
-        subscriptionPlanId: null,
-        startDate: trialStart,
-        endDate: trialEnd,
-        amountPaid: 0,
-        status: "active",
-      });
-
       // send verification email
       await sendVerificationEmail(user);
 
       return res.status(201).json({
         success: true,
         exists: false,
-        message: "User created successfully with 7-day free trial.",
+        message: "User created successfully. Choose a plan to continue.",
         data: user,
       });
     } else {
