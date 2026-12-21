@@ -193,6 +193,19 @@ const auth = (req, res, next) => {
     next();
   } catch (error) {
     console.error("Auth Middleware Error:", error);
+    if (error instanceof jwt.TokenExpiredError) {
+      res.clearCookie("token", {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+      });
+      return res.status(401).json({
+        success: false,
+        code: "TOKEN_EXPIRED",
+        message: "Your session has expired. Please sign in again.",
+      });
+    }
+
     return res.status(401).json({
       success: false,
       message: "Invalid or expired token",

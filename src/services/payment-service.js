@@ -65,7 +65,11 @@ const STATIC_ADDON_CATALOG = {
   appointmentbooking: { key: 'appointmentbooking', name: 'Appointment Booking', price: 200, yearlyPrice: 1800, billingType: 'monthly', unlockedFields: ['businessHours'] },
   whatsappintegration: { key: 'whatsappintegration', name: 'WhatsApp Integration', price: 150, yearlyPrice: 1350, billingType: 'monthly', unlockedFields: ['enableWhatsApp'] },
   analytics: { key: 'analytics', name: 'Advanced Analytics', price: 150, yearlyPrice: 1350, billingType: 'monthly', unlockedFields: ['analytics'] },
-  docsmanager: { key: 'docsmanager', name: 'Docs Manager', price: 150, yearlyPrice: 1350, billingType: 'monthly', unlockedFields: ['downloads'] }
+  docsmanager: { key: 'docsmanager', name: 'Docs Manager', price: 150, yearlyPrice: 1350, billingType: 'monthly', unlockedFields: ['downloads'] },
+  nfccardservice: { key: 'nfccardservice', name: 'NFC Card Service', price: 200, yearlyPrice: 1800, billingType: 'monthly', unlockedFields: [] },
+  multiwebsitesetup: { key: 'multiwebsitesetup', name: 'Custom Multi-Website Setup', price: 200, yearlyPrice: 1800, billingType: 'monthly', unlockedFields: [] },
+  customcardsetup: { key: 'customcardsetup', name: 'Custom Card Setup', price: 200, yearlyPrice: 1800, billingType: 'monthly', unlockedFields: [] },
+  profilereaction: { key: 'profilereaction', name: 'Custom Profile Reaction', price: 200, yearlyPrice: 1800, billingType: 'monthly', unlockedFields: [] }
 };
 
 const MASTER_PLANS_MAP = {

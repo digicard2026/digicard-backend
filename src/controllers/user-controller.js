@@ -363,6 +363,24 @@ exports.verifyUser = async (req, res) => {
   }
 };
 
+const hashResetToken = (token) =>
+  crypto.createHash("sha256").update(String(token)).digest("hex");
+
+const verifyResetJwt = (token) => {
+  try {
+    return verifyToken(token, JWT_SECRET);
+  } catch (err) {
+    if (
+      err instanceof jwt.TokenExpiredError ||
+      err instanceof jwt.JsonWebTokenError ||
+      err.message === "JWT secret is required"
+    ) {
+      return null;
+    }
+    throw err;
+  }
+};
+
 // -------------------- FORGOT PASSWORD --------------------
 exports.forgotPassword = async (req, res) => {
   try {
@@ -373,6 +391,10 @@ exports.forgotPassword = async (req, res) => {
     if (!user) return res.status(200).json({ message: "If the email exists, a password reset link has been sent." });
 
     const resetToken = generateResetToken(user._id, JWT_SECRET);
+    user.resetPasswordTokenHash = hashResetToken(resetToken);
+    user.resetPasswordExpiresAt = new Date(Date.now() + 60 * 60 * 1000);
+    await user.save();
+
     const resetLink = `${FRONTEND_URL.replace(/\/$/, "")}/reset-password?resetToken=${resetToken}`;
     const transporter = await createTransport();
 
@@ -396,15 +418,30 @@ exports.forgotPassword = async (req, res) => {
 exports.verifyResetToken = async (req, res) => {
   try {
     const { resetToken } = req.params;
-    const payload = verifyToken(resetToken, JWT_SECRET);
+    if (!resetToken) {
+      return res.status(400).json({ error: "Reset token is required." });
+    }
+
+    const payload = verifyResetJwt(resetToken);
+    if (!payload?.userId) {
+      return res.status(400).json({ error: "Invalid or expired reset token." });
+    }
 
     const user = await findUserById(payload.userId);
     if (!user) return res.status(404).json({ error: "User not found." });
 
+    const tokenHash = hashResetToken(resetToken);
+    const isExpired =
+      !user.resetPasswordExpiresAt ||
+      new Date(user.resetPasswordExpiresAt).getTime() <= Date.now();
+    if (!user.resetPasswordTokenHash || user.resetPasswordTokenHash !== tokenHash || isExpired) {
+      return res.status(400).json({ error: "This reset link has already been used or has expired." });
+    }
+
     res.status(200).json({ message: "Reset token is valid." });
   } catch (err) {
     console.error("Verify reset token error:", err);
-    res.status(400).json({ error: "Invalid or expired token." });
+    res.status(500).json({ error: "Internal Server Error" });
   }
 };
 
@@ -420,12 +457,38 @@ exports.resetPassword = async (req, res) => {
         error: "Password must be at least 8 characters long and include uppercase, lowercase, number and a special character.",
       });
 
-    const payload = verifyToken(resetToken, JWT_SECRET);
-    const user = await findUserById(payload.userId);
-    if (!user) return res.status(404).json({ error: "User not found." });
+    const payload = verifyResetJwt(resetToken);
+    if (!payload?.userId) {
+      return res.status(400).json({ error: "Invalid or expired reset token." });
+    }
 
-    user.password = await hashPassword(password);
-    await user.save();
+    const existingUser = await findUserById(payload.userId);
+    if (!existingUser) return res.status(404).json({ error: "User not found." });
+
+    const hashedPassword = await hashPassword(password);
+    const tokenHash = hashResetToken(resetToken);
+
+    const updatedUser = await User.findOneAndUpdate(
+      {
+        _id: payload.userId,
+        resetPasswordTokenHash: tokenHash,
+        resetPasswordExpiresAt: { $gt: new Date() },
+      },
+      {
+        $set: {
+          password: hashedPassword,
+          resetPasswordTokenHash: null,
+          resetPasswordExpiresAt: null,
+          passwordUpdatedAt: new Date(),
+          updatedAt: new Date(),
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedUser) {
+      return res.status(400).json({ error: "This reset link has already been used or has expired." });
+    }
 
     res.status(200).json({ message: "Password reset successfully." });
   } catch (err) {
