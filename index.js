@@ -16,7 +16,6 @@ app.set('trust proxy', 1);
 const bodyParser = require("body-parser"); // Added for email + PDF
 const AzureBlobUtil = require('./src/utils/azureBlobUtil');
 // Route files
-const authRoutes = require('./src/routes/auth-routes');
 const userRoutes = require('./src/routes/user-routes');
 const cardRoutes = require('./src/routes/card-routes');
 const cardController = require('./src/controllers/card-controller');
@@ -65,7 +64,6 @@ app.get("/api/v1", (req, res) => {
 
 // Main API Routes
 app.use('/api/v1/user', userRoutes);
-app.use("/api/v1/auth", authRoutes);
 app.use('/api/v1/franchise-partner', franchisePartner);
 
 // Email invoice route
